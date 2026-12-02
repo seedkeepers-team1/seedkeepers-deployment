@@ -1,0 +1,3 @@
+CREATE DATABASE catalog;
+CREATE DATABASE transaction;
+CREATE DATABASE germination;
