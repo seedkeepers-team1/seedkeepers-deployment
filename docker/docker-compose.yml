@@ -1,36 +1,161 @@
+x-app-env: &app-env
+  JAVA_TOOL_OPTIONS: "-Duser.timezone=UTC"
+
+x-business-env: &business-env
+  <<: *app-env
+  SPRING_RABBITMQ_HOST: rabbitmq
+  SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI: http://keycloak:8080/realms/Seedkeepers
+
+x-business-dependencies: &business-dependencies
+  postgres:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+  keycloak:
+    condition: service_healthy
+
+x-app-health: &app-health
+  interval: 5s
+  timeout: 3s
+  retries: 24
+  start_period: 30s
+
 services:
   postgres:
     image: postgres:17
-    container_name: postgres
     environment:
-      - POSTGRES_USER=user
-      - POSTGRES_PASSWORD=password
-    ports:
-      - "127.0.0.1:5432:5432"
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
     volumes:
-      - ./postgresql/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./postgresql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "user", "-d", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+
   redis:
     image: redis:7
-    container_name: redis
-    ports:
-      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
   rabbitmq:
     image: rabbitmq:4-management
-    container_name: rabbitmq
     environment:
-      - RABBITMQ_DEFAULT_USER=user
-      - RABBITMQ_DEFAULT_PASS=password
+      RABBITMQ_DEFAULT_USER: user
+      RABBITMQ_DEFAULT_PASS: password
     ports:
-      - "127.0.0.1:5672:5672"
       - "127.0.0.1:15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
-    container_name: keycloak
-    command: start-dev --import-realm
+    command: ["start-dev", "--import-realm"]
     environment:
-      - KC_BOOTSTRAP_ADMIN_USERNAME=admin
-      - KC_BOOTSTRAP_ADMIN_PASSWORD=password
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: password
+      KC_HEALTH_ENABLED: "true"
+      KC_HOSTNAME: http://keycloak:8080
     volumes:
-      - ../keycloak:/opt/keycloak/data/import
+      - keycloakdata:/opt/keycloak/data
+      - ../keycloak:/opt/keycloak/data/import:ro
     ports:
       - "127.0.0.1:8080:8080"
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          { printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&0;
+          grep -q '^HTTP/1\.[01] 200'; } 0<>/dev/tcp/127.0.0.1/9000
+      interval: 5s
+      timeout: 4s
+      retries: 36
+      start_period: 30s
+
+  catalog-service:
+    build:
+      context: ../../catalog-service
+      dockerfile: Dockerfile
+    environment:
+      <<: *business-env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/catalog
+    depends_on: *business-dependencies
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9001/actuator/health/readiness"]
+
+  transaction-service:
+    build:
+      context: ../../transaction-service
+      dockerfile: Dockerfile
+    environment:
+      <<: *business-env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/transaction
+      CATALOG_SERVICE_URL: http://catalog-service:9001
+    depends_on:
+      <<: *business-dependencies
+      catalog-service:
+        condition: service_healthy
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9002/actuator/health/readiness"]
+
+  germination-service:
+    build:
+      context: ../../germination-service
+      dockerfile: Dockerfile
+    environment:
+      <<: *business-env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/germination
+    depends_on: *business-dependencies
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9003/actuator/health/readiness"]
+
+  edge-service:
+    build:
+      context: ../../edge-service
+      dockerfile: Dockerfile
+    environment:
+      <<: *app-env
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_SECURITY_OAUTH2_CLIENT_PROVIDER_KEYCLOAK_ISSUER_URI: http://keycloak:8080/realms/Seedkeepers
+      CATALOG_SERVICE_URL: http://catalog-service:9001
+      TRANSACTION_SERVICE_URL: http://transaction-service:9002
+      GERMINATION_SERVICE_URL: http://germination-service:9003
+    depends_on:
+      redis:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      catalog-service:
+        condition: service_healthy
+      transaction-service:
+        condition: service_healthy
+      germination-service:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/actuator/health/readiness"]
+
+volumes:
+  pgdata:
+  redisdata:
+  keycloakdata:
